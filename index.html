@@ -1,0 +1,495 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import { 
+  getFirestore, doc, setDoc, getDoc, updateDoc, 
+  onSnapshot, collection, arrayUnion, deleteDoc
+} from 'firebase/firestore';
+
+// --- Firebase 配置 ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'nou-ultimate-pro-v2';
+
+// --- 常數與工具 ---
+const COLORS = ['red', 'blue', 'green', 'yellow'];
+const VALUES = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'Skip', 'Rev', 'D2'];
+const COLOR_CLASSES = {
+  red: 'bg-red-500',
+  blue: 'bg-blue-500',
+  green: 'bg-green-500',
+  yellow: 'bg-yellow-500',
+  wild: 'bg-gradient-to-br from-red-500 via-green-500 to-blue-500'
+};
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [view, setView] = useState('lobby'); // lobby, waiting, game, result
+  const [roomCode, setRoomCode] = useState('');
+  const [playerName, setPlayerName] = useState('玩家' + Math.floor(Math.random() * 1000));
+  const [game, setGame] = useState(null);
+  const [rooms, setRooms] = useState([]);
+  const [isAiMode, setIsAiMode] = useState(false);
+  const [difficulty, setDifficulty] = useState('normal');
+  const [showColorPicker, setShowColorPicker] = useState(null); // {idx, isD4}
+  const [winner, setWinner] = useState(null);
+
+  useEffect(() => {
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const q = collection(db, 'artifacts', appId, 'public', 'data', 'rooms');
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const activeRooms = [];
+      snapshot.forEach(doc => {
+        const data = doc.data();
+        if (data.status === 'waiting') activeRooms.push({ id: doc.id, ...data });
+      });
+      setRooms(activeRooms);
+    });
+    return () => unsubscribe();
+  }, [user]);
+
+  useEffect(() => {
+    if (!user || !roomCode || isAiMode) return;
+    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
+    const unsubscribe = onSnapshot(roomRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        setGame(data);
+        if (data.status === 'playing') setView('game');
+        else if (data.status === 'waiting') setView('waiting');
+        else if (data.status === 'ended') {
+          setWinner(data.winner);
+          setView('result');
+        }
+      }
+    });
+    return () => unsubscribe();
+  }, [user, roomCode, isAiMode]);
+
+  const createDeck = () => {
+    let deck = [];
+    COLORS.forEach(c => {
+      VALUES.forEach(v => {
+        deck.push({ color: c, value: v });
+        if (v !== '0') deck.push({ color: c, value: v });
+      });
+    });
+    for (let i = 0; i < 8; i++) {
+      deck.push({ color: 'wild', value: i < 4 ? 'Wild' : 'D4' });
+    }
+    return deck.sort(() => Math.random() - 0.5);
+  };
+
+  const handleCreateRoom = async () => {
+    if (!roomCode) return;
+    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
+    const newGame = {
+      status: 'waiting',
+      host: user.uid,
+      players: [{ id: user.uid, name: playerName, hand: [], isAi: false }],
+      discard: [],
+      deck: [],
+      turn: 0,
+      dir: 1,
+      currentColor: '',
+      winner: null
+    };
+    await setDoc(roomRef, newGame);
+    setIsAiMode(false);
+    setView('waiting');
+  };
+
+  const handleJoinRoom = async (code) => {
+    const targetCode = code || roomCode;
+    if (!targetCode) return;
+    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', targetCode);
+    const snap = await getDoc(roomRef);
+    if (!snap.exists()) return;
+    const data = snap.data();
+    if (data.players.length >= 4) return;
+    
+    if (!data.players.find(p => p.id === user.uid)) {
+      await updateDoc(roomRef, {
+        players: arrayUnion({ id: user.uid, name: playerName, hand: [], isAi: false })
+      });
+    }
+    setRoomCode(targetCode);
+    setIsAiMode(false);
+    setView('waiting');
+  };
+
+  const startAiGame = (aiCount) => {
+    setIsAiMode(true);
+    let deck = createDeck();
+    let players = [{ id: user.uid, name: playerName, hand: [], isAi: false }];
+    for (let i = 1; i <= aiCount; i++) {
+      players.push({ id: `ai-${i}`, name: `電腦 ${i}`, hand: [], isAi: true });
+    }
+    players.forEach(p => p.hand = deck.splice(0, 7));
+    let startCard = deck.pop();
+    while (startCard.color === 'wild') { deck.push(startCard); deck.sort(() => Math.random() - 0.5); startCard = deck.pop(); }
+
+    setGame({
+      status: 'playing',
+      players,
+      deck,
+      discard: [startCard],
+      currentColor: startCard.color,
+      turn: 0,
+      dir: 1,
+      winner: null
+    });
+    setView('game');
+  };
+
+  const startGame = async () => {
+    let deck = createDeck();
+    const updatedPlayers = game.players.map(p => ({ ...p, hand: deck.splice(0, 7) }));
+    let startCard = deck.pop();
+    while (startCard.color === 'wild') { deck.push(startCard); deck.sort(() => Math.random() - 0.5); startCard = deck.pop(); }
+
+    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
+    await updateDoc(roomRef, {
+      status: 'playing',
+      players: updatedPlayers,
+      deck,
+      discard: [startCard],
+      currentColor: startCard.color
+    });
+  };
+
+  const playCard = async (playerIdx, cardIdx, chosenColor = null) => {
+    if (game.turn !== playerIdx) return;
+    
+    const player = game.players[playerIdx];
+    const card = player.hand[cardIdx];
+    const top = game.discard[game.discard.length - 1];
+
+    if (card.color !== 'wild' && card.color !== game.currentColor && card.value !== top.value) return;
+
+    if (card.color === 'wild' && !chosenColor) {
+      setShowColorPicker({ idx: cardIdx, isD4: card.value === 'D4' });
+      return;
+    }
+
+    let newPlayers = JSON.parse(JSON.stringify(game.players));
+    newPlayers[playerIdx].hand.splice(cardIdx, 1);
+
+    // 勝利檢測
+    if (newPlayers[playerIdx].hand.length === 0) {
+      if (isAiMode) {
+        setWinner(player.name);
+        setView('result');
+      } else {
+        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode), { 
+          status: 'ended',
+          winner: player.name
+        });
+      }
+      return;
+    }
+
+    let nextDir = game.dir;
+    if (card.value === 'Rev') nextDir *= -1;
+    
+    let step = 1;
+    if (card.value === 'Skip') step = 2;
+
+    let nextVictim = (playerIdx + nextDir + newPlayers.length) % newPlayers.length;
+    let newDeck = [...game.deck];
+
+    if (card.value === 'D2') {
+      for(let i=0; i<2; i++) if(newDeck.length) newPlayers[nextVictim].hand.push(newDeck.pop());
+      step = 2;
+    } else if (card.value === 'D4') {
+      for(let i=0; i<4; i++) if(newDeck.length) newPlayers[nextVictim].hand.push(newDeck.pop());
+      step = 2;
+    }
+
+    const nextTurn = (playerIdx + (nextDir * step) + newPlayers.length) % newPlayers.length;
+    const finalColor = chosenColor || card.color;
+
+    const newState = {
+      players: newPlayers,
+      discard: [...game.discard, card],
+      deck: newDeck,
+      currentColor: finalColor,
+      turn: nextTurn,
+      dir: nextDir
+    };
+
+    if (isAiMode) setGame(prev => ({ ...prev, ...newState }));
+    else await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode), newState);
+    setShowColorPicker(null);
+  };
+
+  const drawCard = async (playerIdx) => {
+    if (game.turn !== playerIdx) return;
+    if (game.deck.length === 0) return;
+
+    let newDeck = [...game.deck];
+    const card = newDeck.pop();
+    let newPlayers = JSON.parse(JSON.stringify(game.players));
+    newPlayers[playerIdx].hand.push(card);
+
+    const nextTurn = (playerIdx + game.dir + newPlayers.length) % newPlayers.length;
+    
+    const newState = {
+      players: newPlayers,
+      deck: newDeck,
+      turn: nextTurn
+    };
+
+    if (isAiMode) setGame(prev => ({ ...prev, ...newState }));
+    else await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode), newState);
+  };
+
+  useEffect(() => {
+    if (isAiMode && game && game.players[game.turn].isAi && game.status === 'playing') {
+      const timer = setTimeout(() => {
+        const ai = game.players[game.turn];
+        const top = game.discard[game.discard.length - 1];
+        let playable = ai.hand.map((c, i) => ({...c, i})).filter(c => 
+          c.color === 'wild' || c.color === game.currentColor || c.value === top.value
+        );
+
+        if (playable.length === 0) {
+          drawCard(game.turn);
+        } else {
+          let best = playable[0];
+          if (difficulty === 'hard') {
+            const attack = playable.find(c => c.value === 'D4' || c.value === 'D2');
+            if (attack) best = attack;
+          }
+          
+          if (best.color === 'wild') {
+            const counts = ai.hand.reduce((acc, c) => { if(c.color!=='wild') acc[c.color] = (acc[c.color]||0)+1; return acc; }, {});
+            const bestColor = Object.keys(counts).sort((a,b) => counts[b] - counts[a])[0] || 'red';
+            playCard(game.turn, best.i, bestColor);
+          } else {
+            playCard(game.turn, best.i);
+          }
+        }
+      }, 1200);
+      return () => clearTimeout(timer);
+    }
+  }, [game, isAiMode]);
+
+  const Card = ({ card, onClick, isLarge = false }) => {
+    const symbols = { Skip: '🚫', Rev: '🔄', D2: '+2', Wild: '🎨', D4: '+4' };
+    const display = symbols[card.value] || card.value;
+    const bgColor = COLOR_CLASSES[card.color] || 'bg-slate-700';
+
+    return (
+      <div 
+        onClick={onClick}
+        className={`${bgColor} ${isLarge ? 'w-24 h-36 border-4' : 'w-16 h-24 border-2'} border-white rounded-xl shadow-xl flex items-center justify-center cursor-pointer transform hover:-translate-y-2 transition-all active:scale-95`}
+      >
+        <span className={`${isLarge ? 'text-4xl' : 'text-2xl'} font-black text-white italic drop-shadow-md`}>
+          {display}
+        </span>
+      </div>
+    );
+  };
+
+  const handleReturnToLobby = () => {
+    setGame(null);
+    setRoomCode('');
+    setWinner(null);
+    setView('lobby');
+  };
+
+  if (view === 'lobby') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-white p-6 flex flex-col items-center">
+        <h1 className="text-6xl font-black italic bg-gradient-to-r from-red-500 via-yellow-500 to-blue-500 bg-clip-text text-transparent mt-10 mb-2">NOU!</h1>
+        <p className="text-slate-500 text-xs tracking-widest uppercase mb-10">Ultimate Multiplayer Edition</p>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-8 w-full max-w-5xl">
+          <div className="bg-slate-900 border border-slate-800 p-8 rounded-3xl shadow-2xl">
+            <h2 className="text-xl font-bold mb-6 flex items-center gap-2"><i className="fa-solid fa-globe text-blue-500"></i> 連線對戰</h2>
+            <div className="space-y-4">
+              <input value={playerName} onChange={e => setPlayerName(e.target.value)} placeholder="暱稱" className="w-full bg-slate-800 border-none rounded-xl px-4 py-3" />
+              <div className="flex gap-2">
+                <input value={roomCode} onChange={e => setRoomCode(e.target.value.toUpperCase())} placeholder="房號" className="flex-1 bg-slate-800 border-none rounded-xl px-4 py-3 uppercase" />
+                <button onClick={handleCreateRoom} className="bg-blue-600 px-6 rounded-xl font-bold">創建</button>
+              </div>
+            </div>
+            <div className="mt-8">
+              <h3 className="text-xs font-bold text-slate-500 mb-4 uppercase">公開房間</h3>
+              <div className="space-y-2 max-h-48 overflow-y-auto">
+                {rooms.length === 0 && <p className="text-slate-700 text-sm italic">目前無房間...</p>}
+                {rooms.map(r => (
+                  <div key={r.id} className="bg-slate-800/50 p-3 rounded-xl flex justify-between items-center border border-slate-700/50">
+                    <span className="font-bold">{r.id} <span className="text-xs text-slate-500">({r.players.length}/4)</span></span>
+                    <button onClick={() => handleJoinRoom(r.id)} className="text-blue-400 font-bold text-sm">申請加入</button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 p-8 rounded-3xl shadow-2xl flex flex-col">
+            <h2 className="text-xl font-bold mb-6 flex items-center gap-2"><i className="fa-solid fa-robot text-purple-500"></i> 單機練習</h2>
+            <div className="space-y-4 flex-1">
+              <div className="flex gap-2">
+                {['easy', 'normal', 'hard'].map(d => (
+                  <button key={d} onClick={() => setDifficulty(d)} className={`flex-1 py-2 rounded-lg text-xs font-bold ${difficulty === d ? 'bg-purple-600 text-white' : 'bg-slate-800 text-slate-500'}`}>
+                    {d === 'easy' ? '簡單' : d === 'normal' ? '普通' : '困難'}
+                  </button>
+                ))}
+              </div>
+              <button onClick={() => startAiGame(1)} className="w-full bg-slate-800 border border-slate-700 py-3 rounded-xl font-bold">1 VS 1</button>
+              <button onClick={() => startAiGame(3)} className="w-full bg-purple-600 text-white py-4 rounded-xl font-bold shadow-lg">1 VS 3</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (view === 'waiting') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-6">
+        <div className="w-full max-w-md bg-slate-900 rounded-3xl p-8 border border-slate-800 shadow-2xl">
+          <div className="text-center mb-8">
+            <p className="text-slate-500 text-xs font-bold uppercase mb-1">房間代碼</p>
+            <h2 className="text-5xl font-black text-blue-500 uppercase tracking-tighter">{roomCode}</h2>
+          </div>
+          <div className="space-y-3 mb-10">
+            {game?.players.map((p, i) => (
+              <div key={i} className="flex items-center gap-4 bg-slate-800 p-4 rounded-2xl border border-white/5">
+                <div className="w-10 h-10 bg-slate-700 rounded-full flex items-center justify-center font-bold">{p.name[0]}</div>
+                <span className="font-bold">{p.name} {p.id === game.host && '👑'}</span>
+              </div>
+            ))}
+          </div>
+          {game?.host === user.uid ? (
+            <button onClick={startGame} className="w-full bg-green-600 py-4 rounded-2xl font-black text-xl">開始遊戲</button>
+          ) : (
+            <div className="text-center text-slate-500 animate-pulse font-bold">等待房主開始...</div>
+          )}
+          <button onClick={handleReturnToLobby} className="w-full mt-4 text-slate-500 text-sm">退出房間</button>
+        </div>
+      </div>
+    );
+  }
+
+  if (view === 'game') {
+    const meIdx = game.players.findIndex(p => p.id === user.uid);
+    const me = game.players[meIdx];
+    const top = game.discard[game.discard.length - 1];
+    const isMyTurn = game.turn === meIdx;
+
+    return (
+      <div className="min-h-screen bg-slate-950 text-white flex flex-col overflow-hidden relative">
+        <div className="p-4 bg-slate-900/50 flex justify-between items-center border-b border-white/5 z-10">
+          <div className="flex items-center gap-3">
+            <div className={`w-4 h-4 rounded-full ${COLOR_CLASSES[game.currentColor]} shadow-[0_0_10px_rgba(255,255,255,0.3)]`}></div>
+            <span className="text-xs font-black uppercase">當前顏色: {game.currentColor}</span>
+          </div>
+          <button onClick={handleReturnToLobby} className="text-slate-600 hover:text-slate-400 text-xs font-bold">退出</button>
+        </div>
+
+        <div className="flex-1 relative flex items-center justify-center">
+          <div className="absolute top-8 flex gap-4 w-full justify-center px-4 overflow-x-auto no-scrollbar">
+            {game.players.map((p, i) => i !== meIdx && (
+              <div key={i} className={`p-2 rounded-2xl border transition-all ${game.turn === i ? 'border-yellow-500 scale-110' : 'border-slate-800 opacity-60'}`}>
+                <div className="text-[10px] text-slate-500 font-bold text-center">{p.name}</div>
+                <div className="flex items-center justify-center gap-1 mt-1">
+                  <div className="w-3 h-4 bg-slate-700 rounded-sm"></div>
+                  <span className="text-xs font-black">{p.hand.length}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex gap-8 items-center scale-125 md:scale-150">
+            <div onClick={() => drawCard(meIdx)} className="w-20 h-28 bg-slate-800 border-4 border-slate-700 rounded-xl flex items-center justify-center shadow-2xl cursor-pointer">
+              <div className="text-slate-600 font-black italic">NOU!</div>
+            </div>
+            <Card card={top} isLarge={true} />
+          </div>
+        </div>
+
+        <div className="bg-slate-900/80 backdrop-blur-xl p-6 pb-12 border-t border-white/10 z-10">
+          <div className="flex justify-between items-center mb-6 px-4">
+            <span className={`text-sm font-black uppercase tracking-widest ${isMyTurn ? 'text-yellow-400 animate-pulse' : 'text-slate-600'}`}>
+              {isMyTurn ? '● 輪到你了 ●' : `等待 ${game.players[game.turn].name}...`}
+            </span>
+            <span className="text-xs text-slate-500 font-bold">{me.hand.length} 張牌</span>
+          </div>
+          
+          <div className="flex justify-center -space-x-8 overflow-x-auto pb-4 no-scrollbar">
+            {me.hand.map((c, i) => (
+              <Card key={i} card={c} onClick={() => playCard(meIdx, i)} />
+            ))}
+          </div>
+        </div>
+
+        {showColorPicker && (
+          <div className="absolute inset-0 bg-slate-950/90 backdrop-blur-sm z-[100] flex items-center justify-center">
+            <div className="bg-slate-900 p-8 rounded-3xl shadow-2xl max-w-xs w-full text-center">
+              <h3 className="text-2xl font-black mb-6 italic">{showColorPicker.isD4 ? '+4 變色!' : '指定顏色'}</h3>
+              <div className="grid grid-cols-2 gap-4">
+                {COLORS.map(c => (
+                  <button key={c} onClick={() => playCard(meIdx, showColorPicker.idx, c)} className={`${COLOR_CLASSES[c]} aspect-square rounded-2xl shadow-lg hover:scale-110 transition-transform`}></button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (view === 'result') {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6 relative overflow-hidden">
+        {/* 背景裝飾 */}
+        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[500px] bg-blue-500/10 rounded-full blur-[120px]"></div>
+        <div className="absolute top-1/4 left-1/4 w-[300px] h-[300px] bg-red-500/10 rounded-full blur-[100px]"></div>
+
+        <div className="bg-slate-900/40 backdrop-blur-2xl border border-white/10 p-12 rounded-[40px] shadow-2xl text-center max-w-md w-full relative z-10 animate-in fade-in zoom-in duration-500">
+          <div className="mb-6">
+            <i className="fa-solid fa-crown text-6xl text-yellow-500 animate-bounce"></i>
+          </div>
+          
+          <h2 className="text-2xl font-bold text-slate-400 uppercase tracking-[0.2em] mb-2">勝利者</h2>
+          <h1 className="text-6xl font-black italic bg-gradient-to-r from-red-500 via-yellow-400 to-blue-500 bg-clip-text text-transparent mb-12 drop-shadow-sm">
+            {winner}
+          </h1>
+
+          <div className="space-y-4">
+            <button 
+              onClick={handleReturnToLobby}
+              className="w-full bg-white text-slate-950 py-5 rounded-2xl font-black text-xl hover:bg-yellow-400 transition-all active:scale-95 shadow-xl shadow-white/5"
+            >
+              返回大廳
+            </button>
+            <p className="text-slate-600 text-xs font-medium uppercase tracking-widest">
+              Game Over • NOU! Ultimate
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+}
